@@ -11,7 +11,11 @@ from ecommerce_integrations.controllers.inventory import (
 )
 from ecommerce_integrations.controllers.scheduling import need_to_run
 from ecommerce_integrations.unicommerce.api_client import UnicommerceAPIClient
-from ecommerce_integrations.unicommerce.constants import MODULE_NAME, SETTINGS_DOCTYPE
+from ecommerce_integrations.unicommerce.constants import (
+    ITEM_SYNC_CHECKBOX,
+    MODULE_NAME,
+    SETTINGS_DOCTYPE,
+)
 from ecommerce_integrations.unicommerce.utils import create_unicommerce_log
 
 
@@ -223,11 +227,26 @@ def update_inventory_on_unicommerce(client=None, force=False):
 
 
 def _get_pending_inventory(warehouse: str) -> list:
-    """Items of `warehouse` whose stock changed since they were last synced (oldest change first)."""
-    if cint(frappe.db.get_value("Warehouse", warehouse, "is_group")):
-        return get_inventory_levels_of_group_warehouse(warehouse=warehouse, integration=MODULE_NAME)
+    """Items of `warehouse` whose stock changed since they were last synced (oldest change first).
 
-    return get_inventory_levels(warehouses=(warehouse,), integration=MODULE_NAME)
+    Items with "Sync Item with Unicommerce" unchecked are left out.
+    """
+    if cint(frappe.db.get_value("Warehouse", warehouse, "is_group")):
+        pending = get_inventory_levels_of_group_warehouse(warehouse=warehouse, integration=MODULE_NAME)
+    else:
+        pending = get_inventory_levels(warehouses=(warehouse,), integration=MODULE_NAME)
+
+    if not pending:
+        return []
+
+    enabled_items = set(
+        frappe.get_all(
+            "Item",
+            filters={"name": ("in", [d.item_code for d in pending]), ITEM_SYNC_CHECKBOX: 1},
+            pluck="name",
+        )
+    )
+    return [d for d in pending if d.item_code in enabled_items]
 
 
 def _update_inventory_sync_status(ecom_items: Iterable[str], timestamp: str) -> None:

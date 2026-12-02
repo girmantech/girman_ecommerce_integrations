@@ -117,6 +117,15 @@ class UnicommerceAPIClient:
 			endpoint = "/services/rest/v1/catalog/itemType/edit"
 		return self.request(endpoint=endpoint, body={"itemType": item_dict})
 
+	def create_category(self, category_dict: JsonDict) -> tuple[JsonDict, bool]:
+		"""Create/update a product category on unicommerce.
+
+		ref: https://documentation.unicommerce.com/docs/category-addoredit.html
+		"""
+		return self.request(
+			endpoint="/services/rest/v1/product/category/addOrEdit", body={"category": category_dict}
+		)
+
 	def get_sales_order(self, order_code: str) -> JsonDict | None:
 		"""Get details for a sales order.
 

@@ -8,6 +8,7 @@ from frappe.utils import cstr, get_url, now, to_markdown
 from frappe.utils.nestedset import get_root_of
 from stdnum.ean import is_valid as validate_barcode
 
+from ecommerce_integrations.controllers.inventory import update_inventory_sync_status
 from ecommerce_integrations.ecommerce_integrations.doctype.ecommerce_item import ecommerce_item
 from ecommerce_integrations.unicommerce.api_client import JsonDict, UnicommerceAPIClient
 from ecommerce_integrations.unicommerce.constants import (
@@ -89,7 +90,8 @@ def import_product_from_unicommerce(sku: str, client: UnicommerceAPIClient = Non
 def link_item_with_unicommerce(item: str, sku: str | None = None) -> dict:
     """Link an ERPNext Item with a product that already exists in Unicommerce.
 
-    Only the link (Ecommerce Item) is created. Nothing is changed in the Item or in Unicommerce.
+    The link (Ecommerce Item) is created and "Sync Item with Unicommerce" is enabled on the Item.
+    Nothing is changed in Unicommerce.
     `sku` is needed only when the Unicommerce SKU differs from the Item Code.
     """
     frappe.only_for("System Manager")
@@ -162,7 +164,7 @@ def _create_item_dict(uni_item):
 
     item_dict["barcodes"] = _get_barcode_data(uni_item)
     item_dict["disabled"] = int(not uni_item.get("enabled"))
-    item_dict["item_group"] = _get_item_group(uni_item.get("categoryCode"))
+    item_dict["item_category"] = _get_item_group(uni_item.get("categoryCode"))
     item_dict["name"] = item_dict["item_code"]  # when naming is by item series
 
     return item_dict
@@ -263,17 +265,73 @@ def upload_new_items(force=False) -> None:
         return
 
     new_items = _get_new_items()
-    if not new_items:
+    if new_items:
+        _upload_with_log(new_items)
+
+
+def sync_item_on_save(doc, method=None) -> None:
+    """Item `on_update`: act on the "Sync Item with Unicommerce" checkbox.
+
+    - Item not yet linked: upload it to Unicommerce in the background.
+    - Linked item with the checkbox enabled again: mark its stock as pending, so the
+      next inventory sync pushes the latest quantity even if no Bin changed since.
+
+    Disabling the checkbox needs nothing here, both syncs skip unchecked items.
+    """
+    if doc.flags.from_integration or not doc.get(ITEM_SYNC_CHECKBOX):
         return
 
+    settings = frappe.get_cached_doc(SETTINGS_DOCTYPE)
+    if not settings.is_enabled():
+        return
+
+    linked_item = frappe.db.get_value(
+        "Ecommerce Item", {"integration": MODULE_NAME, "erpnext_item_code": doc.name}
+    )
+    if linked_item:
+        previous = doc.get_doc_before_save()
+        if previous and not previous.get(ITEM_SYNC_CHECKBOX):
+            update_inventory_sync_status(linked_item, "1970-01-01 00:00:00")
+    elif settings.upload_item_to_unicommerce:
+        frappe.enqueue(
+            "ecommerce_integrations.unicommerce.product.upload_saved_item",
+            queue="short",
+            job_id=f"unicommerce_item_upload::{doc.name}",
+            deduplicate=True,
+            enqueue_after_commit=True,
+            item_code=doc.name,
+        )
+
+
+def upload_saved_item(item_code: ItemCode) -> None:
+    """Background job queued by `sync_item_on_save`."""
+    settings = frappe.get_cached_doc(SETTINGS_DOCTYPE)
+    if not (settings.is_enabled() and settings.upload_item_to_unicommerce):
+        return
+
+    # the checkbox or the link may have changed while the job was waiting
+    if item_code in _get_new_items(item_code):
+        _upload_with_log([item_code])
+
+
+def enable_sync_on_link(doc, method=None) -> None:
+    """Ecommerce Item `after_insert`: linked or imported items start with sync enabled."""
+    if doc.integration != MODULE_NAME or doc.flags.keep_item_sync_setting:
+        return
+
+    frappe.db.set_value("Item", doc.erpnext_item_code, ITEM_SYNC_CHECKBOX, 1)
+
+
+def _upload_with_log(item_codes: List[ItemCode]) -> None:
+    """Upload items and record the outcome in an integration log."""
     log = create_unicommerce_log(
         status="Queued",
-        message=f"Item sync initiated for {len(new_items)} item(s)",
+        message=f"Item sync initiated for {len(item_codes)} item(s)",
         make_new=True
     )
 
-    synced_items = upload_items_to_unicommerce(new_items, log=log)
-    unsynced_items = set(new_items) - set(synced_items)
+    synced_items = upload_items_to_unicommerce(item_codes, log=log)
+    unsynced_items = set(item_codes) - set(synced_items)
 
     log.message = (
         "Item sync completed\n\n"
@@ -281,10 +339,10 @@ def upload_new_items(force=False) -> None:
         f"✗ Failed ({len(unsynced_items)}): {', '.join(unsynced_items) if unsynced_items else 'None'}"
     )
     log.status = "Success" if synced_items else "Failure"
-    log.save()
+    log.save(ignore_permissions=True)
 
 
-def _get_new_items() -> List[ItemCode]:
+def _get_new_items(item_code: ItemCode | None = None) -> List[ItemCode]:
     """Get items that need to be synced to Unicommerce.
     
     🔧 CRITICAL FIX: Changed `item.item_code` to `item.name`
@@ -313,9 +371,12 @@ def _get_new_items() -> List[ItemCode]:
             FROM `tabItem` item
             LEFT JOIN `tabEcommerce Item` ei
                 ON ei.erpnext_item_code = item.name
+                AND ei.integration = %(integration)s
             WHERE ei.erpnext_item_code IS NULL
               AND item.{ITEM_SYNC_CHECKBOX} = 1
-        """
+              {"AND item.name = %(item_code)s" if item_code else ""}
+        """,
+        {"integration": MODULE_NAME, "item_code": item_code},
     )
 
     return [item[0] for item in new_items]
@@ -345,7 +406,11 @@ def upload_items_to_unicommerce(
             sku = item_data.get("skuCode")
 
             item_exists = bool(client.get_unicommerce_item(sku, log_error=False))
-            _, status = client.create_update_item(item_data, update=item_exists)
+            response, status = client.create_update_item(item_data, update=item_exists)
+
+            if not status and _is_missing_category_error(response):
+                _create_category(item_data.get("categoryCode"), client)
+                response, status = client.create_update_item(item_data, update=item_exists)
 
             if status:
                 _handle_ecommerce_item(item_code)
@@ -373,6 +438,39 @@ def upload_items_to_unicommerce(
         log.add_comment("Comment", f"\nSummary: {len(synced_items)}/{total_items} synced, {len(failed_items)} failed")
 
     return synced_items
+
+
+def _is_missing_category_error(response: JsonDict | None) -> bool:
+    """True if Unicommerce rejected an item because its category does not exist."""
+    errors = (response or {}).get("errors") or []
+    return any(
+        error.get("code") == 10013 or error.get("message") == "INVALID_CATEGORY_CODE" for error in errors
+    )
+
+
+def _create_category(category_code: str, client: UnicommerceAPIClient) -> None:
+    """Create a product category in Unicommerce, named after its code.
+
+    Call only for a category Unicommerce reported as missing: the same API edits existing ones.
+    """
+    tax_type_code = frappe.db.get_single_value(SETTINGS_DOCTYPE, "default_gst_tax_type_code")
+    if not tax_type_code:
+        frappe.throw(
+            _(
+                "Category {0} does not exist in Unicommerce. Set 'GST Tax Type Code for New Categories' "
+                "in Unicommerce Settings so that it can be created."
+            ).format(category_code)
+        )
+
+    _response, status = client.create_category(
+        {"code": category_code, "name": category_code, "gstTaxTypeCode": tax_type_code}
+    )
+    if not status:
+        frappe.throw(_("Could not create category {0} in Unicommerce.").format(category_code))
+
+    create_unicommerce_log(
+        status="Success", message=f"Created category {category_code} in Unicommerce", make_new=True
+    )
 
 
 def _build_unicommerce_item(item_code: ItemCode) -> JsonDict:
@@ -404,11 +502,11 @@ def _build_unicommerce_item(item_code: ItemCode) -> JsonDict:
         elif barcode.barcode_type == "UPC-A":
             item_json["upc"] = barcode.barcode
 
-    item_json["categoryCode"] = frappe.db.get_value("Item Group", item.item_group, PRODUCT_CATEGORY_FIELD)
+    item_json["categoryCode"] = item.get("item_category")
     # append site prefix to image url
     item_json["imageUrl"] = get_url(item.image)
     item_json["maxRetailPrice"] = item.standard_rate
-    item_json["description"] = frappe.utils.strip_html_tags(item.description)
+    item_json["description"] = frappe.utils.strip_html_tags(item.description or item.item_name)
     item_json["costPrice"] = item.valuation_rate
 
     return item_json
@@ -423,7 +521,7 @@ def _handle_ecommerce_item(item_code: ItemCode) -> None:
     if ecommerce_item:
         frappe.db.set_value("Ecommerce Item", ecommerce_item, "item_synced_on", now())
     else:
-        frappe.get_doc(
+        new_link = frappe.get_doc(
             {
                 "doctype": "Ecommerce Item",
                 "integration": MODULE_NAME,
@@ -432,7 +530,10 @@ def _handle_ecommerce_item(item_code: ItemCode) -> None:
                 "sku": item_code,
                 "item_synced_on": now(),
             }
-        ).insert()
+        )
+        # don't re-enable sync if the user unchecked it while the upload was running
+        new_link.flags.keep_item_sync_setting = True
+        new_link.insert(ignore_permissions=True)
 
 
 def validate_item(doc, method=None):

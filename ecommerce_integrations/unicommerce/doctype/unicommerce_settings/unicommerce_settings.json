@@ -21,6 +21,7 @@
   "item_sync_settings_section",
   "upload_item_to_unicommerce",
   "default_item_group",
+  "default_gst_tax_type_code",
   "sales_order_syncing_section",
   "only_sync_completed_orders",
   "order_sync_frequency",
@@ -235,10 +236,16 @@
   },
   {
    "default": "0",
-   "description": "If enabled, any new item with \"sync with Unicommerce\" checked will be uploaded to Unicommerce on an hourly basis.",
+   "description": "If enabled, any new item with \"sync with Unicommerce\" checked will be uploaded to Unicommerce when it is saved. Failed uploads are retried hourly.",
    "fieldname": "upload_item_to_unicommerce",
    "fieldtype": "Check",
    "label": "Upload new items to Unicommerce"
+  },
+  {
+   "description": "GST tax type code (as defined in Unicommerce) used when a missing product category is created during item upload.",
+   "fieldname": "default_gst_tax_type_code",
+   "fieldtype": "Data",
+   "label": "GST Tax Type Code for New Categories"
   },
   {
    "default": "0",
@@ -346,7 +353,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-08-14 11:47:19.914965",
+ "modified": "2026-11-30 18:00:00.000000",
  "modified_by": "Administrator",
  "module": "unicommerce",
  "name": "Unicommerce Settings",

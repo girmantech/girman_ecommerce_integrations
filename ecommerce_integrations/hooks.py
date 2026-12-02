@@ -106,6 +106,11 @@ before_uninstall = "ecommerce_integrations.uninstall.before_uninstall"
 # ---------------
 # Hook on document methods and events
 
+doc_events = {
+	"Item": {"on_update": "ecommerce_integrations.unicommerce.product.sync_item_on_save"},
+	"Ecommerce Item": {"after_insert": "ecommerce_integrations.unicommerce.product.enable_sync_on_link"},
+}
+
 # doc_events = {
 # 	"Item": {
 # 		"after_insert": "ecommerce_integrations.shopify.product.upload_erpnext_item",
