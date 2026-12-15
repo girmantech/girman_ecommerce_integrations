@@ -4,6 +4,7 @@ from collections.abc import Iterable
 
 import frappe
 from frappe.utils import cint, now
+from frappe.utils.nestedset import get_descendants_of
 
 from ecommerce_integrations.controllers.inventory import (
     get_inventory_levels,
@@ -24,6 +25,9 @@ MAX_RUN_SECONDS = 240
 
 # Rows updated per query while marking Ecommerce Items as synced.
 SYNC_STATUS_CHUNK_SIZE = 500
+
+# Older than any stock change, so the next sync treats the item as never synced.
+NEVER_SYNCED_ON = "1970-01-01 00:00:00"
 
 
 def update_inventory_on_unicommerce(client=None, force=False):
@@ -249,3 +253,44 @@ def _update_inventory_sync_status(ecom_items: Iterable[str], timestamp: str) -> 
                 title="Failed to update sync status",
                 message=frappe.get_traceback(),
             )
+
+
+
+def reset_inventory_sync_status(warehouse: str | None = None) -> int:
+    """Make the next inventory sync send the full stock instead of only changed items.
+
+    Resets `inventory_synced_on` of Unicommerce Ecommerce Items that have stock in `warehouse`
+    (all Unicommerce items if not given). The timestamp is per item, so an item that is also
+    in another warehouse gets resent there as well.
+
+    returns: number of Ecommerce Items reset.
+    """
+    EcommerceItem = frappe.qb.DocType("Ecommerce Item")
+    condition = EcommerceItem.integration == MODULE_NAME
+
+    if warehouse:
+        Bin = frappe.qb.DocType("Bin")
+        warehouses = (warehouse, *get_descendants_of("Warehouse", warehouse))
+        items_in_warehouse = frappe.qb.from_(Bin).select(Bin.item_code).where(Bin.warehouse.isin(warehouses))
+        condition = condition & EcommerceItem.erpnext_item_code.isin(items_in_warehouse)
+
+    count = frappe.qb.from_(EcommerceItem).select(EcommerceItem.name).where(condition).run()
+    frappe.qb.update(EcommerceItem).set(EcommerceItem.inventory_synced_on, NEVER_SYNCED_ON).where(
+        condition
+    ).run()
+
+    return len(count)
+
+
+@frappe.whitelist()
+def resend_all_inventory(warehouse: str | None = None) -> int:
+    """Resend the full stock of `warehouse` (or of all warehouses) to Unicommerce now."""
+    frappe.only_for("System Manager")
+
+    count = reset_inventory_sync_status(warehouse)
+    frappe.enqueue(
+        "ecommerce_integrations.unicommerce.inventory.update_inventory_on_unicommerce",
+        queue="long",
+        force=True,
+    )
+    return count
