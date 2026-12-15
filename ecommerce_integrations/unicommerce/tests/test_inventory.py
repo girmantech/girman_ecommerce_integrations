@@ -8,7 +8,11 @@ from erpnext.stock.utils import get_stock_balance
 
 from ecommerce_integrations.ecommerce_integrations.doctype.ecommerce_item import ecommerce_item
 from ecommerce_integrations.unicommerce.constants import MODULE_NAME
-from ecommerce_integrations.unicommerce.inventory import update_inventory_on_unicommerce
+from ecommerce_integrations.controllers.inventory import get_inventory_levels, update_inventory_sync_status
+from ecommerce_integrations.unicommerce.inventory import (
+	reset_inventory_sync_status,
+	update_inventory_on_unicommerce,
+)
 from ecommerce_integrations.unicommerce.tests.test_client import TestCaseApiClient
 
 
@@ -90,6 +94,29 @@ class TestUnicommerceProduct(TestCaseApiClient):
 		# There's nothing to test after this.
 		# responses library should match the correct response and fail if not done so.
 		update_inventory_on_unicommerce(client=self.client, force=True)
+
+	def test_reset_inventory_sync_status(self):
+		"""requirement: a full resync makes already synced items pending again, only for the given warehouse"""
+		make_stock_entry(item_code="_TestInventoryItemA", qty=5, to_warehouse="Stores - WP", rate=10)
+		make_stock_entry(
+			item_code="_TestInventoryItemC", qty=5, to_warehouse="Work In Progress - WP", rate=10
+		)
+		for ecom_item in self.ecom_items:
+			update_inventory_sync_status(ecom_item, frappe.utils.now())
+
+		def pending(warehouse):
+			return {d.item_code for d in get_inventory_levels((warehouse,), MODULE_NAME)}
+
+		self.assertEqual(pending("Stores - WP"), set())
+
+		reset_inventory_sync_status("Stores - WP")
+
+		self.assertIn("_TestInventoryItemA", pending("Stores - WP"))
+		self.assertNotIn("_TestInventoryItemC", pending("Work In Progress - WP"))
+
+		reset_inventory_sync_status()
+
+		self.assertIn("_TestInventoryItemC", pending("Work In Progress - WP"))
 
 
 def make_ecommerce_item(item_code):

@@ -60,6 +60,7 @@ class UnicommerceSettings(SettingController):
 
 		self.validate_warehouse_mapping()
 		self.validate_auto_grn_settings()
+		self.warehouses_to_resync = self.get_warehouses_to_resync()
 		if not self.access_token or now_datetime() >= get_datetime(self.expires_on):
 			try:
 				self.update_tokens()
@@ -70,6 +71,40 @@ class UnicommerceSettings(SettingController):
 
 		if not self.flags.ignore_custom_fields:
 			setup_custom_fields(update=False)
+
+	def on_update(self):
+		warehouses = getattr(self, "warehouses_to_resync", [])
+		if not warehouses:
+			return
+
+		from ecommerce_integrations.unicommerce.inventory import reset_inventory_sync_status
+
+		for warehouse in warehouses:
+			reset_inventory_sync_status(warehouse)
+
+		frappe.msgprint(
+			_("Facility changed for {0}. Full stock of these warehouses will be sent in the next inventory sync.").format(
+				", ".join(warehouses)
+			),
+			alert=True,
+		)
+
+	def get_warehouses_to_resync(self) -> list[ERPNextWarehouse]:
+		"""Enabled warehouses whose mapping is new or points to a different facility than before."""
+		old_doc = self.get_doc_before_save()
+		if not old_doc:
+			return []
+
+		old_mapping = {
+			row.erpnext_warehouse: (row.unicommerce_facility_code, row.enabled)
+			for row in old_doc.warehouse_mapping
+		}
+		return [
+			row.erpnext_warehouse
+			for row in self.warehouse_mapping
+			if row.enabled
+			and old_mapping.get(row.erpnext_warehouse) != (row.unicommerce_facility_code, row.enabled)
+		]
 
 	def renew_tokens(self, save=True):
 		if now_datetime() >= get_datetime(self.expires_on):

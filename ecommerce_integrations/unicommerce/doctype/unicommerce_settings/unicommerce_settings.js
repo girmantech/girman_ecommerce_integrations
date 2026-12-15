@@ -36,6 +36,43 @@ frappe.ui.form.on("Unicommerce Settings", {
 		});
 
 		frm.add_custom_button(
+			__("Inventory (Full Resync)"),
+			() => {
+				frappe.prompt(
+					[
+						{
+							fieldname: "warehouse",
+							fieldtype: "Link",
+							options: "Warehouse",
+							label: __("Warehouse"),
+							description: __("Leave empty to resend all warehouses."),
+						},
+					],
+					({ warehouse }) => {
+						frappe.call({
+							method: "ecommerce_integrations.unicommerce.inventory.resend_all_inventory",
+							args: { warehouse },
+							freeze: true,
+							freeze_message: __("Preparing full inventory resync..."),
+							callback: (r) => {
+								if (!r.exc) {
+									frappe.msgprint(
+										__("Full resync started for {0} items. Check View Logs for the summary.", [
+											r.message,
+										]),
+									);
+								}
+							},
+						});
+					},
+					__("Full Inventory Resync"),
+					__("Resend"),
+				);
+			},
+			__("Sync Now"),
+		);
+
+		frm.add_custom_button(
 			__("Return Putaways"),
 			() => {
 				frappe.call({
